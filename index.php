@@ -14,6 +14,7 @@ function check_csrf(): void {
     }
 }
 function is_admin(): bool { return !empty($_SESSION['admin_id']); }
+function is_owner(): bool { return is_admin() && (($_SESSION['admin_role'] ?? '') === 'owner'); }
 function client_ip(): string {
     // Do not trust X-Forwarded-For on shared hosting; use the server-provided remote address.
     return substr((string)($_SERVER['REMOTE_ADDR'] ?? 'unknown'), 0, 45);
@@ -33,6 +34,22 @@ try {
     exit;
 }
 
+// Refresh permissions from the database so role changes take effect immediately.
+if (is_admin()) {
+    $account = $pdo->prepare('SELECT username, role FROM admins WHERE id = ? LIMIT 1');
+    $account->execute([(int)$_SESSION['admin_id']]);
+    $currentAccount = $account->fetch();
+    if (!$currentAccount) {
+        unset($_SESSION['admin_id'], $_SESSION['admin_name'], $_SESSION['admin_role']);
+        session_regenerate_id(true);
+    } else {
+        $_SESSION['admin_name'] = (string)$currentAccount['username'];
+        $_SESSION['admin_role'] = (string)($currentAccount['role'] ?? 'owner');
+    }
+}
+require_once __DIR__ . '/demo_reset.php';
+$demoLastReset = quietboard_demo_reset($pdo);
+
 // The global lock is stored in MySQL so it survives sessions and server restarts.
 // If the v3 migration has not run yet, fail open for reading; the upgrade instructions
 // require running upgrade.php before enabling the lock.
@@ -49,18 +66,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if ($action === 'login') {
         $username = trim((string)($_POST['username'] ?? ''));
         $password = (string)($_POST['password'] ?? '');
-        $stmt = $pdo->prepare('SELECT id, username, password_hash FROM admins WHERE username = ? LIMIT 1');
+        $stmt = $pdo->prepare('SELECT id, username, password_hash, role FROM admins WHERE username = ? LIMIT 1');
         $stmt->execute([$username]); $admin = $stmt->fetch();
         if ($admin && password_verify($password, $admin['password_hash'])) {
             session_regenerate_id(true);
             $_SESSION['admin_id'] = (int)$admin['id'];
             $_SESSION['admin_name'] = (string)$admin['username'];
+            $_SESSION['admin_role'] = (string)($admin['role'] ?? 'owner');
             redirect_board();
         }
         $_SESSION['flash'] = 'Login failed. Check your username and password.';
         redirect_board();
     }
-    if ($action === 'logout') { unset($_SESSION['admin_id'], $_SESSION['admin_name']); session_regenerate_id(true); redirect_board(); }
+    if ($action === 'logout') { unset($_SESSION['admin_id'], $_SESSION['admin_name'], $_SESSION['admin_role']); session_regenerate_id(true); redirect_board(); }
 
     if ($action === 'post') {
         // Enforce read-only mode on the server; hiding forms alone is not sufficient.
@@ -75,9 +93,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $_SESSION['flash'] = 'Posts must contain 1–4,000 characters.'; redirect_board();
         }
         $ip = client_ip();
-        $ban = $pdo->prepare('SELECT id FROM bans WHERE ip_address = ? LIMIT 1');
-        $ban->execute([$ip]);
-        if ($ban->fetch() && !is_admin()) { http_response_code(403); exit('Posting is disabled for this IP address.'); }
+        if (!is_admin()) {
+            $ban = $pdo->prepare('SELECT id FROM bans WHERE ip_address = ? LIMIT 1');
+            $ban->execute([$ip]);
+            if ($ban->fetch()) { http_response_code(403); exit('Posting is disabled for this IP address.'); }
+        }
 
         if ($threadId > 0) {
             $q = $pdo->prepare('SELECT id, sticky, locked FROM threads WHERE id = ?'); $q->execute([$threadId]); $thread = $q->fetch();
@@ -128,6 +148,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $pdo->prepare('UPDATE threads SET sticky = ? WHERE id = ?')->execute([$sticky, $id]);
         prune_threads($pdo); redirect_board();
     }
+    if (in_array($action, ['ban', 'unban'], true) && !is_owner()) { http_response_code(403); exit('Only the board owner can access IP ban controls.'); }
     if ($action === 'ban') {
         $id = (int)($_POST['post_id'] ?? 0);
         $q = $pdo->prepare('SELECT ip_address FROM posts WHERE id = ?'); $q->execute([$id]); $ip = $q->fetchColumn();
@@ -155,9 +176,9 @@ function prune_threads(PDO $pdo): void {
     }
 }
 $threads = $pdo->query('SELECT * FROM threads ORDER BY sticky DESC, bumped_at DESC, id DESC')->fetchAll();
-$postsStmt = $pdo->prepare('SELECT * FROM posts WHERE thread_id = ? ORDER BY id ASC');
+$postsStmt = $pdo->prepare('SELECT id, thread_id, name, body, created_at FROM posts WHERE thread_id = ? ORDER BY id ASC');
 $flash = $_SESSION['flash'] ?? ''; unset($_SESSION['flash']);
-$bans = is_admin() ? $pdo->query('SELECT id, ip_address, reason, created_at FROM bans ORDER BY id DESC')->fetchAll() : [];
+
 ?>
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -185,7 +206,7 @@ $bans = is_admin() ? $pdo->query('SELECT id, ip_address, reason, created_at FROM
 <?php if (is_admin()): ?><div class="admin-tools">
 <details><summary>Edit</summary><form method="post"><input type="hidden" name="csrf" value="<?= h(csrf_token()) ?>"><input type="hidden" name="action" value="edit_post"><input type="hidden" name="post_id" value="<?= (int)$post['id'] ?>"><textarea name="body" required maxlength="4000"><?= h((string)$post['body']) ?></textarea><button>Save edit</button></form></details>
 <form class="smallform" method="post" onsubmit="return confirm('Delete this post?')"><input type="hidden" name="csrf" value="<?= h(csrf_token()) ?>"><input type="hidden" name="action" value="delete_post"><input type="hidden" name="post_id" value="<?= (int)$post['id'] ?>"><button>Delete</button></form>
-<form class="smallform" method="post" onsubmit="return confirm('Ban this poster IP? Shared IPs may affect other people.')"><input type="hidden" name="csrf" value="<?= h(csrf_token()) ?>"><input type="hidden" name="action" value="ban"><input type="hidden" name="post_id" value="<?= (int)$post['id'] ?>"><input name="reason" placeholder="Ban reason" aria-label="Ban reason"><button>Ban IP</button></form>
+<?php if (is_owner()): ?><form class="smallform" method="post" onsubmit="return confirm('Ban this poster IP? Shared IPs may affect other people.')"><input type="hidden" name="csrf" value="<?= h(csrf_token()) ?>"><input type="hidden" name="action" value="ban"><input type="hidden" name="post_id" value="<?= (int)$post['id'] ?>"><input name="reason" placeholder="Ban reason" aria-label="Ban reason"><button>Ban IP</button></form><?php endif; ?>
 </div><?php endif; ?></div>
 <?php endforeach; ?>
 <div class="row"><?php if ((!(int)$thread['locked'] || is_admin()) && (!$globalLocked || is_admin())): ?><form method="post" style="flex:1;min-width:240px"><input type="hidden" name="csrf" value="<?= h(csrf_token()) ?>"><input type="hidden" name="action" value="post"><input type="hidden" name="thread_id" value="<?= (int)$thread['id'] ?>"><textarea name="body" required maxlength="4000" placeholder="Reply to thread #<?= (int)$thread['id'] ?>" style="min-height:65px"></textarea><div class="row"><label><input type="checkbox" name="sage" value="1" style="width:auto"> Sage (don't bump)</label><button>Reply</button></div></form><?php else: ?><span class="muted"><?= (int)$thread['locked'] && !is_admin() ? 'This thread is locked.' : 'Board is read-only.' ?></span><?php endif; ?>
@@ -195,7 +216,7 @@ $bans = is_admin() ? $pdo->query('SELECT id, ip_address, reason, created_at FROM
 <?php if (!$threads): ?><p class="muted">No threads yet. Start one above.</p><?php endif; ?>
 <?php if (!is_admin()): ?><section class="panel" id="admin"><h2 style="margin-top:0">Admin login</h2><form method="post"><input type="hidden" name="csrf" value="<?= h(csrf_token()) ?>"><input type="hidden" name="action" value="login"><p><label>Username<input name="username" required autocomplete="username"></label></p><p><label>Password<input type="password" name="password" required autocomplete="current-password"></label></p><button>Log in</button></form></section>
 <?php else: ?><section class="panel"><h2 style="margin-top:0">Administration</h2>
-<p><a href="admin.php">Open admin dashboard: board lock, accounts, password, and IP bans →</a></p>
+<p><a href="admin.php">Open admin dashboard: <?= is_owner() ? 'board lock, account management, password, and IP bans' : 'moderator settings and password' ?> →</a></p><p class="muted">Demo board: threads, posts, IP bans, and the global lock reset every 30 minutes when the site is next visited. Administrator accounts are kept.</p>
 <form method="post" class="row"><input type="hidden" name="csrf" value="<?= h(csrf_token()) ?>"><input type="hidden" name="action" value="change_admin_name"><label style="flex:1">Admin username / display name<input name="admin_name" maxlength="40" required value="<?= h((string)($_SESSION['admin_name'] ?? 'Admin')) ?>"></label><button>Change name</button></form></section><?php endif; ?>
 <footer class="muted" style="padding:20px 0;text-align:center">QuietBoard · Keep it civil.</footer>
 </main></body></html>
